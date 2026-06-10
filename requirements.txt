@@ -1,0 +1,4 @@
+python-telegram-bot
+requests
+APScheduler==3.10.4
+python-dotenv==1.0.0
