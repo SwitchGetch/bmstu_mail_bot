@@ -4,9 +4,9 @@ SQLite база данных.
 Схема:
   users (
       chat_id  INTEGER PRIMARY KEY,
+      username TEXT,
       login    TEXT NOT NULL,
       password TEXT NOT NULL,   -- зашифровано Fernet
-      active   INTEGER DEFAULT 1,
       last_uid INTEGER DEFAULT 0
   )
 """
@@ -31,28 +31,49 @@ def init_db() -> None:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS users (
                 chat_id  INTEGER PRIMARY KEY,
-                login    TEXT    NOT NULL,
-                password TEXT    NOT NULL,
-                active   INTEGER NOT NULL DEFAULT 1,
+                username TEXT,
+                login    TEXT NOT NULL,
+                password TEXT NOT NULL,
                 last_uid INTEGER NOT NULL DEFAULT 0
             );
         """)
+        # Миграция: добавляем username если нет
+        try:
+            conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
+        except Exception:
+            pass
+        # Миграция: удаляем active если есть (пересоздаём таблицу без неё)
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "active" in cols:
+            conn.executescript("""
+                CREATE TABLE users_new (
+                    chat_id  INTEGER PRIMARY KEY,
+                    username TEXT,
+                    login    TEXT NOT NULL,
+                    password TEXT NOT NULL,
+                    last_uid INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO users_new (chat_id, username, login, password, last_uid)
+                    SELECT chat_id, username, login, password, last_uid FROM users WHERE active = 1;
+                DROP TABLE users;
+                ALTER TABLE users_new RENAME TO users;
+            """)
 
 
-def save_user(chat_id: int, login: str, password: str) -> None:
+def save_user(chat_id: int, login: str, password: str, username: str | None = None) -> None:
     encrypted = _fernet.encrypt(password.encode()).decode()
     with _connect() as conn:
         conn.execute(
             """
-            INSERT INTO users (chat_id, login, password, active, last_uid)
-            VALUES (?, ?, ?, 1, 0)
+            INSERT INTO users (chat_id, username, login, password, last_uid)
+            VALUES (?, ?, ?, ?, 0)
             ON CONFLICT(chat_id) DO UPDATE SET
+                username = excluded.username,
                 login    = excluded.login,
                 password = excluded.password,
-                active   = 1,
                 last_uid = 0
             """,
-            (chat_id, login, encrypted),
+            (chat_id, username, login, encrypted),
         )
 
 
@@ -75,19 +96,9 @@ def delete_user(chat_id: int) -> None:
         conn.execute("DELETE FROM users WHERE chat_id = ?", (chat_id,))
 
 
-def set_active(chat_id: int, active: bool) -> None:
+def get_all_users() -> list[sqlite3.Row]:
     with _connect() as conn:
-        conn.execute(
-            "UPDATE users SET active = ? WHERE chat_id = ?",
-            (1 if active else 0, chat_id),
-        )
-
-
-def get_active_users() -> list[sqlite3.Row]:
-    with _connect() as conn:
-        return conn.execute(
-            "SELECT * FROM users WHERE active = 1"
-        ).fetchall()
+        return conn.execute("SELECT * FROM users").fetchall()
 
 
 def get_last_uid(chat_id: int) -> int:

@@ -71,7 +71,7 @@ async def _check_user(bot: Bot, chat_id: int, login: str, password: str) -> None
 
 
 async def check_all_users(bot: Bot) -> None:
-    users = db.get_active_users()
+    users = db.get_all_users()
     logger.info("Проверяю почту для %d пользователей", len(users))
 
     for user in users:

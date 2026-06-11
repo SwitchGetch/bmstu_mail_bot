@@ -253,10 +253,9 @@ def fetch_new_messages(
         max_uid = max(r['uid'] for r in all_reports)
 
         if last_uid == 0:
-            candidates = [r for r in all_reports if 'Seen' not in r['flags']]
+            candidates = []
         else:
-            candidates = [r for r in all_reports
-                          if r['uid'] > last_uid and 'Seen' not in r['flags']]
+            candidates = [r for r in all_reports if r['uid'] > last_uid and 'Seen' not in r['flags']]
 
         results = []
         for report in candidates:
