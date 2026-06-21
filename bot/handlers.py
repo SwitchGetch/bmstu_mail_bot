@@ -56,7 +56,23 @@ ADMIN_TEXT = """⚙️ <b>Админ панель</b>
 
 /broadcast — отправить сообщение всем активным пользователям
 /send — отправить сообщение конкретному пользователю
-/users — список активных пользователей"""
+/users — список всех пользователей
+/sync_usernames — синхронизировать юзернеймы из Telegram"""
+
+
+def _is_admin(update: Update) -> bool:
+    return update.effective_chat.id == config.ADMIN_CHAT_ID
+
+
+async def _notify_admin(context, text: str) -> None:
+    try:
+        await context.bot.send_message(
+            chat_id=config.ADMIN_CHAT_ID,
+            text=text,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
 
 
 # ── обычные команды ───────────────────────────────────────────────────────────
@@ -69,7 +85,7 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     chat_id = update.effective_chat.id
     user = db.get_user(chat_id)
 
-    if user:
+    if user and user["active"]:
         await update.message.reply_text(
             f"Ты уже вошёл как <code>{user['login']}</code>.\n"
             f"Чтобы сменить аккаунт — сначала выйди через /logout",
@@ -96,35 +112,66 @@ async def got_credentials(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     login, password = parts[0], parts[1]
 
-    await update.message.reply_text("🔄 Проверяю данные...")
+    # Удаляем сообщение с паролем из истории чата
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
 
-    ok, err = test_connection(login, password)
+    await context.bot.send_message(chat_id=chat_id, text="🔄 Проверяю данные...")
+
+    ok, full_name = test_connection(login, password)
     if not ok:
-        await update.message.reply_text(
-            f"❌ Не удалось войти: {err}\n"
-            "Попробуй ещё раз или нажми /login снова."
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"❌ Не удалось войти: {full_name}\nПопробуй ещё раз или нажми /login снова.",
         )
         return ConversationHandler.END
 
     username = update.effective_user.username
-    db.save_user(chat_id, login, password, username)
-    await update.message.reply_text(
-        f"✅ Выполнен вход в аккаунт <code>{login}</code>.\nНовые непрочитанные письма буду пересылать сюда.",
+    db.save_user(chat_id, login, password, username, full_name)
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"✅ Выполнен вход в аккаунт <code>{login}</code>.\nНовые непрочитанные письма буду пересылать сюда.",
         parse_mode=ParseMode.HTML,
     )
+
+    user_display = f"@{username}" if username else f"chat_id={chat_id}"
+    await _notify_admin(context,
+        f"🟢 <b>Новый пользователь</b>\n"
+        f"Username: {user_display}\n"
+        f"ФИО: {full_name or 'неизвестно'}\n"
+        f"chat_id: <code>{chat_id}</code>\n"
+        f"Логин: <code>{login}</code>"
+    )
+
     return ConversationHandler.END
 
 
 async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     user = db.get_user(chat_id)
-    if not user:
+    if not user or not user["active"]:
         await update.message.reply_text("Ты ещё не вошёл в аккаунт. Используй /login")
         return
-    db.delete_user(chat_id)
+
+    username = f"@{user['username']}" if user["username"] else f"chat_id={chat_id}"
+    login = user["login"]
+    full_name = user["full_name"] or "неизвестно"
+
+    db.set_active(chat_id, False)
     await update.message.reply_text(
-        "👋 Пересылка остановлена, данные удалены.\n"
+        "👋 Пересылка остановлена.\n"
         "Чтобы войти снова — используй /login"
+    )
+
+    await _notify_admin(context,
+        f"🔴 <b>Пользователь вышел</b>\n"
+        f"Username: {username}\n"
+        f"ФИО: {full_name}\n"
+        f"chat_id: <code>{chat_id}</code>\n"
+        f"Логин: <code>{login}</code>"
     )
 
 
@@ -154,28 +201,16 @@ async def got_support_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     username = update.effective_user.username
     user_display = f"@{username}" if username else f"chat_id={chat_id}"
 
-    try:
-        await context.bot.send_message(
-            chat_id=config.ADMIN_CHAT_ID,
-            text=(
-                f"📩 <b>Сообщение от пользователя</b>\n"
-                f"От: {user_display} (chat_id: <code>{chat_id}</code>)\n\n"
-                f"{update.message.text}"
-            ),
-            parse_mode=ParseMode.HTML,
-        )
-        await update.message.reply_text("✅ Сообщение отправлено разработчику.")
-    except Exception:
-        await update.message.reply_text("❌ Не удалось отправить сообщение. Попробуй позже.")
-
+    await _notify_admin(context,
+        f"📩 <b>Сообщение от пользователя</b>\n"
+        f"От: {user_display} (chat_id: <code>{chat_id}</code>)\n\n"
+        f"{update.message.text}"
+    )
+    await update.message.reply_text("✅ Сообщение отправлено разработчику.")
     return ConversationHandler.END
 
 
 # ── /admin ────────────────────────────────────────────────────────────────────
-
-def _is_admin(update: Update) -> bool:
-    return update.effective_chat.id == config.ADMIN_CHAT_ID
-
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_admin(update):
@@ -186,15 +221,51 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_admin(update):
         return
-    users = db.get_all_users()
-    if not users:
-        await update.message.reply_text("Нет активных пользователей.")
+    all_users = db.get_all_users()
+    active_users = [u for u in all_users if u["active"]]
+    if not all_users:
+        await update.message.reply_text("Нет пользователей.")
         return
-    lines = [f"👥 <b>Активные пользователи ({len(users)}):</b>\n"]
+
+    lines = [f"Активных: {len(active_users)} / Всего: {len(all_users)}", ""]
+    for u in all_users:
+        username = f"@{u['username']}" if u["username"] else "—"
+        full_name = u["full_name"] or "—"
+        lines.append(
+            f"chat_id: {u['chat_id']}\n"
+            f"Username: {username}\n"
+            f"ФИО: {full_name}\n"
+            f"Логин: {u['login']}\n"
+            f"Активный: {u['active']}\n"
+        )
+
+    import io
+    file = io.BytesIO("\n".join(lines).encode("utf-8"))
+    file.name = "users.txt"
+    await update.message.reply_document(document=file, filename="users.txt")
+
+
+async def cmd_sync_usernames(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    users = db.get_all_users()
+    updated = 0
+    failed = 0
     for u in users:
-        username = f"@{u['username']}" if u["username"] else "без username"
-        lines.append(f"• {username} — <code>{u['chat_id']}</code> — {u['login']}")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        try:
+            chat = await context.bot.get_chat(u["chat_id"])
+            username = chat.username
+            with db._connect() as conn:
+                conn.execute(
+                    "UPDATE users SET username = ? WHERE chat_id = ?",
+                    (username, u["chat_id"])
+                )
+            updated += 1
+        except Exception:
+            failed += 1
+    await update.message.reply_text(
+        f"✅ Синхронизация завершена.\nОбновлено: {updated}, ошибок: {failed}"
+    )
 
 
 async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -205,7 +276,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
 
 async def got_broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    users = db.get_all_users()
+    users = db.get_active_users()
     text = update.message.text
     success = 0
     failed = 0
@@ -243,7 +314,10 @@ async def got_user_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             await update.message.reply_text("Пользователь не найден. Попробуй ещё раз:")
             return WAITING_USER_ID
         context.user_data["target_chat_id"] = chat_id
-        await update.message.reply_text(f"Введи сообщение для пользователя <code>{chat_id}</code>:", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            f"Введи сообщение для пользователя <code>{chat_id}</code>:",
+            parse_mode=ParseMode.HTML
+        )
         return WAITING_USER_MESSAGE
     except ValueError:
         await update.message.reply_text("Некорректный chat_id. Введи число:")
@@ -260,6 +334,13 @@ async def got_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     return ConversationHandler.END
 
 
+# ── /cancel ───────────────────────────────────────────────────────────────────
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.message.reply_text("❌ Действие отменено.")
+    return ConversationHandler.END
+
+
 # ── сборка хендлеров ──────────────────────────────────────────────────────────
 
 def build_login_conversation() -> ConversationHandler:
@@ -270,7 +351,7 @@ def build_login_conversation() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_credentials)
             ],
         },
-        fallbacks=[],
+        fallbacks=[CommandHandler("cancel", cmd_cancel)],
     )
 
 
@@ -282,7 +363,7 @@ def build_support_conversation() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_support_message)
             ],
         },
-        fallbacks=[],
+        fallbacks=[CommandHandler("cancel", cmd_cancel)],
     )
 
 
@@ -294,7 +375,7 @@ def build_broadcast_conversation() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_broadcast_message)
             ],
         },
-        fallbacks=[],
+        fallbacks=[CommandHandler("cancel", cmd_cancel)],
     )
 
 
@@ -309,5 +390,5 @@ def build_send_conversation() -> ConversationHandler:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_user_message)
             ],
         },
-        fallbacks=[],
+        fallbacks=[CommandHandler("cancel", cmd_cancel)],
     )

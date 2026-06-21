@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -35,7 +36,7 @@ async def _check_user(bot: Bot, chat_id: int, login: str, password: str) -> None
     letters, new_last_uid = fetch_new_messages(login, password, last_uid)
 
     if letters is None:
-        db.delete_user(chat_id)
+        db.set_active(chat_id, False)
         logger.warning("Автологаут chat_id=%d — не удалось авторизоваться", chat_id)
         try:
             await bot.send_message(
@@ -71,9 +72,10 @@ async def _check_user(bot: Bot, chat_id: int, login: str, password: str) -> None
 
 
 async def check_all_users(bot: Bot) -> None:
-    users = db.get_all_users()
+    users = db.get_active_users()
     logger.info("Проверяю почту для %d пользователей", len(users))
 
+    tasks = []
     for user in users:
         chat_id: int = user["chat_id"]
         login: str = user["login"]
@@ -81,7 +83,12 @@ async def check_all_users(bot: Bot) -> None:
         if password is None:
             logger.warning("Не удалось получить пароль для chat_id=%d", chat_id)
             continue
-        await _check_user(bot, chat_id, login, password)
+        tasks.append(_check_user(bot, chat_id, login, password))
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, Exception):
+            logger.exception("Необработанная ошибка при проверке почты: %s", result)
 
 
 def start_scheduler(bot: Bot) -> AsyncIOScheduler:

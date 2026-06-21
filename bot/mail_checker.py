@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 import re
 import io
@@ -8,22 +9,18 @@ import requests
 import urllib3
 import xml.etree.ElementTree as ET
 
-urllib3.disable_warnings()
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://student.bmstu.ru"
 
 
-def _strip_html(html: str) -> str:
-    text = re.sub(r'<br\s*/?>', '\n', html, flags=re.IGNORECASE)
+def _strip_html(raw: str) -> str:
+    text = re.sub(r'<br\s*/?>', '\n', raw, flags=re.IGNORECASE)
     text = re.sub(r'<p[^>]*>', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'</p>', '', text, flags=re.IGNORECASE)
     text = re.sub(r'<[^>]+>', '', text)
-    text = text.replace('&nbsp;', ' ')
-    text = text.replace('&amp;', '&')
-    text = text.replace('&lt;', '<')
-    text = text.replace('&gt;', '>')
-    text = text.replace('&quot;', '"')
+    text = html.unescape(text)
     text = re.sub(r'\n{3,}', '\n\n', text)
     return text.strip()
 
@@ -45,7 +42,8 @@ def _make_session() -> requests.Session:
     return s
 
 
-def _login(session: requests.Session, login: str, password: str) -> str | None:
+def _login(session: requests.Session, login: str, password: str) -> tuple[str, str] | None:
+    """Возвращает (url_id, real_name) или None при ошибке."""
     username = login.split('@')[0]
     try:
         r = session.post(
@@ -68,7 +66,7 @@ def _login(session: requests.Session, login: str, password: str) -> str | None:
             err_text = error.attrib.get('errorText', 'unknown') if error is not None else 'нет сессии'
             logger.warning("XIMSS login failed для %s: %s", login, err_text)
             return None
-        return session_el.attrib['urlID']
+        return session_el.attrib['urlID'], session_el.attrib.get('realName', '')
     except Exception:
         logger.exception("Ошибка авторизации XIMSS для %s", login)
         return None
@@ -104,12 +102,18 @@ def _ximss(session: requests.Session, url_id: str, seq: int, xml_body: str) -> s
 
 
 def test_connection(login: str, password: str) -> tuple[bool, str]:
+    """Возвращает (True, ФИО) или (False, текст_ошибки)."""
     s = _make_session()
-    url_id = _login(s, login, password)
-    if url_id:
+    try:
+        result = _login(s, login, password)
+        if result is None:
+            return False, 'Неверный логин или пароль. Проверь данные и попробуй снова.'
+        url_id, real_name = result
         _logout(s, url_id)
-        return True, ''
-    return False, 'Неверный логин или пароль. Проверь данные и попробуй снова.'
+        return True, real_name
+    except Exception:
+        logger.exception('Ошибка при проверке подключения для %s', login)
+        return False, 'Ошибка подключения. Попробуй позже.'
 
 
 def _fetch_all_reports(session: requests.Session, url_id: str) -> list[dict] | None:
@@ -155,7 +159,7 @@ def _fetch_all_reports(session: requests.Session, url_id: str) -> list[dict] | N
 
         if not resp.strip():
             logger.warning("Пустой ответ сервера для батча from=%d, пропускаем", start)
-            return None
+            continue
 
         try:
             root = ET.fromstring(resp)
@@ -238,9 +242,10 @@ def fetch_new_messages(
     None вместо писем — не удалось авторизоваться.
     """
     session = _make_session()
-    url_id = _login(session, login, password)
-    if not url_id:
+    login_result = _login(session, login, password)
+    if not login_result:
         return None, last_uid
+    url_id, _ = login_result
     try:
         all_reports = _fetch_all_reports(session, url_id)
 
@@ -253,9 +258,10 @@ def fetch_new_messages(
         max_uid = max(r['uid'] for r in all_reports)
 
         if last_uid == 0:
-            candidates = []
+            candidates = [r for r in all_reports if 'Seen' not in r['flags']]
         else:
-            candidates = [r for r in all_reports if r['uid'] > last_uid and 'Seen' not in r['flags']]
+            candidates = [r for r in all_reports
+                          if r['uid'] > last_uid and 'Seen' not in r['flags']]
 
         results = []
         for report in candidates:

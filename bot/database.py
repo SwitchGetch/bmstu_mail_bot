@@ -3,17 +3,19 @@ SQLite база данных.
 
 Схема:
   users (
-      chat_id  INTEGER PRIMARY KEY,
-      username TEXT,
-      login    TEXT NOT NULL,
-      password TEXT NOT NULL,   -- зашифровано Fernet
-      last_uid INTEGER DEFAULT 0
+      chat_id   INTEGER PRIMARY KEY,
+      username  TEXT,
+      full_name TEXT,
+      login     TEXT NOT NULL,
+      password  TEXT NOT NULL,   -- зашифровано Fernet
+      active    INTEGER NOT NULL DEFAULT 1,
+      last_uid  INTEGER NOT NULL DEFAULT 0
   )
 """
 
 import sqlite3
 from pathlib import Path
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 import config
 
 DB_PATH = Path("bmstu_mail_bot.db")
@@ -30,50 +32,63 @@ def init_db() -> None:
     with _connect() as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS users (
-                chat_id  INTEGER PRIMARY KEY,
-                username TEXT,
-                login    TEXT NOT NULL,
-                password TEXT NOT NULL,
-                last_uid INTEGER NOT NULL DEFAULT 0
+                chat_id   INTEGER PRIMARY KEY,
+                username  TEXT,
+                full_name TEXT,
+                login     TEXT    NOT NULL,
+                password  TEXT    NOT NULL,
+                active    INTEGER NOT NULL DEFAULT 1,
+                last_uid  INTEGER NOT NULL DEFAULT 0
             );
         """)
-        # Миграция: добавляем username если нет
-        try:
-            conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
-        except Exception:
-            pass
-        # Миграция: удаляем active если есть (пересоздаём таблицу без неё)
         cols = [r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
-        if "active" in cols:
-            conn.executescript("""
-                CREATE TABLE users_new (
-                    chat_id  INTEGER PRIMARY KEY,
-                    username TEXT,
-                    login    TEXT NOT NULL,
-                    password TEXT NOT NULL,
-                    last_uid INTEGER NOT NULL DEFAULT 0
-                );
-                INSERT INTO users_new (chat_id, username, login, password, last_uid)
-                    SELECT chat_id, username, login, password, last_uid FROM users WHERE active = 1;
-                DROP TABLE users;
-                ALTER TABLE users_new RENAME TO users;
-            """)
+        for col, definition in [
+            ("username",  "TEXT"),
+            ("full_name", "TEXT"),
+            ("active",    "INTEGER NOT NULL DEFAULT 1"),
+        ]:
+            if col not in cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
+    _migrate_plaintext_passwords()
 
 
-def save_user(chat_id: int, login: str, password: str, username: str | None = None) -> None:
-    encrypted = _fernet.encrypt(password.encode()).decode()
+def _migrate_plaintext_passwords() -> None:
+    """Шифрует пароли, которые хранятся как plaintext (при переходе на шифрование)."""
+    with _connect() as conn:
+        rows = conn.execute("SELECT chat_id, password FROM users").fetchall()
+        for row in rows:
+            try:
+                _fernet.decrypt(row["password"].encode())
+            except (InvalidToken, Exception):
+                encrypted = _fernet.encrypt(row["password"].encode()).decode()
+                conn.execute(
+                    "UPDATE users SET password = ? WHERE chat_id = ?",
+                    (encrypted, row["chat_id"]),
+                )
+
+
+def save_user(
+    chat_id: int,
+    login: str,
+    password: str,
+    username: str | None = None,
+    full_name: str | None = None,
+) -> None:
+    encrypted_password = _fernet.encrypt(password.encode()).decode()
     with _connect() as conn:
         conn.execute(
             """
-            INSERT INTO users (chat_id, username, login, password, last_uid)
-            VALUES (?, ?, ?, ?, 0)
+            INSERT INTO users (chat_id, username, full_name, login, password, active, last_uid)
+            VALUES (?, ?, ?, ?, ?, 1, 0)
             ON CONFLICT(chat_id) DO UPDATE SET
-                username = excluded.username,
-                login    = excluded.login,
-                password = excluded.password,
-                last_uid = 0
+                username  = excluded.username,
+                full_name = excluded.full_name,
+                login     = excluded.login,
+                password  = excluded.password,
+                active    = 1,
+                last_uid  = 0
             """,
-            (chat_id, username, login, encrypted),
+            (chat_id, username, full_name, login, encrypted_password),
         )
 
 
@@ -91,14 +106,24 @@ def get_password(chat_id: int) -> str | None:
     return _fernet.decrypt(row["password"].encode()).decode()
 
 
-def delete_user(chat_id: int) -> None:
+def set_active(chat_id: int, active: bool) -> None:
     with _connect() as conn:
-        conn.execute("DELETE FROM users WHERE chat_id = ?", (chat_id,))
+        conn.execute(
+            "UPDATE users SET active = ? WHERE chat_id = ?",
+            (1 if active else 0, chat_id),
+        )
 
 
 def get_all_users() -> list[sqlite3.Row]:
     with _connect() as conn:
         return conn.execute("SELECT * FROM users").fetchall()
+
+
+def get_active_users() -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT * FROM users WHERE active = 1"
+        ).fetchall()
 
 
 def get_last_uid(chat_id: int) -> int:
