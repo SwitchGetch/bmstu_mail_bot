@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://student.bmstu.ru"
 
+# Сентинел: сервер явно отклонил логин (неверные данные), не сетевая ошибка
+AUTH_FAILED = object()
+
 
 def _strip_html(raw: str) -> str:
     text = re.sub(r'<br\s*/?>', '\n', raw, flags=re.IGNORECASE)
@@ -43,33 +46,29 @@ def _make_session() -> requests.Session:
 
 
 def _login(session: requests.Session, login: str, password: str) -> tuple[str, str] | None:
-    """Возвращает (url_id, real_name) или None при ошибке."""
+    """Возвращает (url_id, real_name), None если сервер отклонил логин, или пробрасывает исключение при сетевой ошибке."""
     username = login.split('@')[0]
-    try:
-        r = session.post(
-            f'{BASE_URL}/XIMSSLogin/',
-            data={
-                'errorAsXML': '1',
-                'EnableUseCookie': '1',
-                'x2auth': '1',
-                'canUpdatePwd': '1',
-                'version': '6.1',
-                'userName': username,
-                'password': password,
-            },
-            timeout=15,
-        )
-        root = ET.fromstring(r.text)
-        session_el = root.find('session')
-        if session_el is None:
-            error = root.find('response')
-            err_text = error.attrib.get('errorText', 'unknown') if error is not None else 'нет сессии'
-            logger.warning("XIMSS login failed для %s: %s", login, err_text)
-            return None
-        return session_el.attrib['urlID'], session_el.attrib.get('realName', '')
-    except Exception:
-        logger.exception("Ошибка авторизации XIMSS для %s", login)
+    r = session.post(
+        f'{BASE_URL}/XIMSSLogin/',
+        data={
+            'errorAsXML': '1',
+            'EnableUseCookie': '1',
+            'x2auth': '1',
+            'canUpdatePwd': '1',
+            'version': '6.1',
+            'userName': username,
+            'password': password,
+        },
+        timeout=15,
+    )
+    root = ET.fromstring(r.text)
+    session_el = root.find('session')
+    if session_el is None:
+        error = root.find('response')
+        err_text = error.attrib.get('errorText', 'unknown') if error is not None else 'нет сессии'
+        logger.warning("XIMSS login failed для %s: %s", login, err_text)
         return None
+    return session_el.attrib['urlID'], session_el.attrib.get('realName', '')
 
 
 def _logout(session: requests.Session, url_id: str) -> None:
@@ -114,6 +113,74 @@ def test_connection(login: str, password: str) -> tuple[bool, str]:
     except Exception:
         logger.exception('Ошибка при проверке подключения для %s', login)
         return False, 'Ошибка подключения. Попробуй позже.'
+
+
+def _fetch_max_uid_from_session(session: requests.Session, url_id: str) -> int:
+    """Возвращает UID последнего письма в INBOX одним запросом, или 0 если ящик пуст."""
+    seq = 1
+    open_resp = _ximss(session, url_id, seq, (
+        '<folderOpen mailbox="INBOX" sortField="INTERNALDATE" sortOrder="asc" '
+        'folder="INBOX-MM-1" id="1">'
+        '<field>FLAGS</field>'
+        '</folderOpen>'
+    ))
+    seq += 1
+    if not open_resp:
+        return 0
+
+    total = 0
+    try:
+        root = ET.fromstring(open_resp)
+        folder_info = root.find('folderReport')
+        if folder_info is not None:
+            total = int(folder_info.attrib.get('messages', '0'))
+    except Exception:
+        return 0
+
+    if total == 0:
+        return 0
+
+    last_idx = total - 1
+    resp = _ximss(session, url_id, seq,
+        f'<folderBrowse folder="INBOX-MM-1" id="{seq}">'
+        f'<index from="{last_idx}" till="{last_idx}"/>'
+        f'</folderBrowse>'
+    )
+    if not resp or not resp.strip():
+        return 0
+
+    try:
+        root = ET.fromstring(resp)
+        reports = root.findall('folderReport')
+        if reports:
+            uid_str = reports[-1].attrib.get('UID')
+            return int(uid_str) if uid_str else 0
+    except Exception:
+        pass
+    return 0
+
+
+def fetch_max_uid(login: str, password: str) -> int | None:
+    """
+    Логинится, получает UID последнего письма в INBOX и выходит.
+    Возвращает UID (0 если ящик пуст) или None при ошибке соединения.
+    """
+    session = _make_session()
+    try:
+        login_result = _login(session, login, password)
+    except Exception:
+        logger.exception("Ошибка соединения при fetch_max_uid для %s", login)
+        return None
+    if login_result is None:
+        return None
+    url_id, _ = login_result
+    try:
+        return _fetch_max_uid_from_session(session, url_id)
+    except Exception:
+        logger.exception("Ошибка при получении max_uid для %s", login)
+        return 0
+    finally:
+        _logout(session, url_id)
 
 
 def _fetch_all_reports(session: requests.Session, url_id: str) -> list[dict] | None:
@@ -202,18 +269,18 @@ def _fetch_body_and_attachments(
             verify=False,
             timeout=20,
         )
-        html = r.text
+        html_content = r.text
 
         body_match = re.search(
             r'class="pronto-RFC822-body">(.*?)<div class="textEnd"',
-            html, re.DOTALL
+            html_content, re.DOTALL
         )
-        body_html = body_match.group(1) if body_match else html
+        body_html = body_match.group(1) if body_match else html_content
         body_text = _strip_html(body_html)
 
         attachments = []
         for match in re.finditer(
-            r'attachment-name="([^"]+)"[\s\S]*?attachment-ref="([^"]+)"', html
+            r'attachment-name="([^"]+)"[\s\S]*?attachment-ref="([^"]+)"', html_content
         ):
             attach_name = match.group(1)
             attach_url = match.group(2)
@@ -242,9 +309,13 @@ def fetch_new_messages(
     None вместо писем — не удалось авторизоваться.
     """
     session = _make_session()
-    login_result = _login(session, login, password)
-    if not login_result:
+    try:
+        login_result = _login(session, login, password)
+    except Exception:
+        logger.exception("Ошибка соединения при логине для %s", login)
         return None, last_uid
+    if login_result is None:
+        return AUTH_FAILED, last_uid
     url_id, _ = login_result
     try:
         all_reports = _fetch_all_reports(session, url_id)

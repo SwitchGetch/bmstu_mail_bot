@@ -7,7 +7,7 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
 import bot.database as db
-from bot.mail_checker import fetch_new_messages, format_message, get_attachment_files
+from bot.mail_checker import fetch_new_messages, format_message, get_attachment_files, AUTH_FAILED
 import config
 
 logger = logging.getLogger(__name__)
@@ -31,13 +31,12 @@ async def _send_text(bot: Bot, chat_id: int, text: str, letter: dict) -> None:
             logger.exception("Критическая ошибка отправки пользователю %d", chat_id)
 
 
-async def _check_user(bot: Bot, chat_id: int, login: str, password: str) -> None:
-    last_uid = db.get_last_uid(chat_id)
-    letters, new_last_uid = fetch_new_messages(login, password, last_uid)
+async def _check_user(bot: Bot, chat_id: int, login: str, password: str, last_uid: int) -> None:
+    letters, new_last_uid = await asyncio.to_thread(fetch_new_messages, login, password, last_uid)
 
-    if letters is None:
+    if letters is AUTH_FAILED:
         db.set_active(chat_id, False)
-        logger.warning("Автологаут chat_id=%d — не удалось авторизоваться", chat_id)
+        logger.warning("Автологаут chat_id=%d — сервер отклонил авторизацию", chat_id)
         try:
             await bot.send_message(
                 chat_id=chat_id,
@@ -49,6 +48,17 @@ async def _check_user(bot: Bot, chat_id: int, login: str, password: str) -> None
             )
         except TelegramError:
             logger.exception("Не удалось отправить уведомление chat_id=%d", chat_id)
+        return
+
+    if letters is None:
+        logger.warning("Ошибка соединения при проверке почты chat_id=%d, пропускаем", chat_id)
+        try:
+            await bot.send_message(
+                chat_id=config.ADMIN_CHAT_ID,
+                text=f"⚠️ Не удалось проверить почту пользователя chat_id={chat_id} — ошибка соединения с сервером. Аккаунт не деактивирован.",
+            )
+        except TelegramError:
+            pass
         return
 
     if new_last_uid > last_uid:
@@ -79,16 +89,18 @@ async def check_all_users(bot: Bot) -> None:
     for user in users:
         chat_id: int = user["chat_id"]
         login: str = user["login"]
-        password = db.get_password(chat_id)
-        if password is None:
-            logger.warning("Не удалось получить пароль для chat_id=%d", chat_id)
+        last_uid: int = user["last_uid"]
+        try:
+            password = db.decrypt_password(user["password"])
+        except Exception:
+            logger.warning("Не удалось расшифровать пароль для chat_id=%d", chat_id)
             continue
-        tasks.append(_check_user(bot, chat_id, login, password))
+        tasks.append(_check_user(bot, chat_id, login, password, last_uid))
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for result in results:
         if isinstance(result, Exception):
-            logger.exception("Необработанная ошибка при проверке почты: %s", result)
+            logger.error("Необработанная ошибка при проверке почты: %s", result, exc_info=result)
 
 
 def start_scheduler(bot: Bot) -> AsyncIOScheduler:

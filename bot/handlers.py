@@ -1,3 +1,5 @@
+import asyncio
+import html
 import logging
 
 from telegram import Update
@@ -7,7 +9,7 @@ from telegram.ext import (
 from telegram.constants import ParseMode
 
 import bot.database as db
-from bot.mail_checker import test_connection
+from bot.mail_checker import test_connection, fetch_max_uid
 import config
 
 logger = logging.getLogger(__name__)
@@ -120,7 +122,7 @@ async def got_credentials(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     await context.bot.send_message(chat_id=chat_id, text="🔄 Проверяю данные...")
 
-    ok, full_name = test_connection(login, password)
+    ok, full_name = await asyncio.to_thread(test_connection, login, password)
     if not ok:
         await context.bot.send_message(
             chat_id=chat_id,
@@ -130,6 +132,10 @@ async def got_credentials(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     username = update.effective_user.username
     db.save_user(chat_id, login, password, username, full_name)
+
+    max_uid = await asyncio.to_thread(fetch_max_uid, login, password)
+    if max_uid is not None:
+        db.set_last_uid(chat_id, max_uid)
 
     await context.bot.send_message(
         chat_id=chat_id,
@@ -204,7 +210,7 @@ async def got_support_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     await _notify_admin(context,
         f"📩 <b>Сообщение от пользователя</b>\n"
         f"От: {user_display} (chat_id: <code>{chat_id}</code>)\n\n"
-        f"{update.message.text}"
+        f"{html.escape(update.message.text)}"
     )
     await update.message.reply_text("✅ Сообщение отправлено разработчику.")
     return ConversationHandler.END

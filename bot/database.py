@@ -59,7 +59,7 @@ def _migrate_plaintext_passwords() -> None:
         for row in rows:
             try:
                 _fernet.decrypt(row["password"].encode())
-            except (InvalidToken, Exception):
+            except InvalidToken:
                 encrypted = _fernet.encrypt(row["password"].encode()).decode()
                 conn.execute(
                     "UPDATE users SET password = ? WHERE chat_id = ?",
@@ -106,12 +106,19 @@ def get_password(chat_id: int) -> str | None:
     return _fernet.decrypt(row["password"].encode()).decode()
 
 
+def decrypt_password(encrypted: str) -> str:
+    return _fernet.decrypt(encrypted.encode()).decode()
+
+
 def set_active(chat_id: int, active: bool) -> None:
     with _connect() as conn:
-        conn.execute(
-            "UPDATE users SET active = ? WHERE chat_id = ?",
-            (1 if active else 0, chat_id),
-        )
+        if active:
+            conn.execute("UPDATE users SET active = 1 WHERE chat_id = ?", (chat_id,))
+        else:
+            conn.execute(
+                "UPDATE users SET active = 0, last_uid = 0 WHERE chat_id = ?",
+                (chat_id,),
+            )
 
 
 def get_all_users() -> list[sqlite3.Row]:
